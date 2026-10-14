@@ -54,6 +54,15 @@ Item {
       if (!lockDueProcess.running) lockDueProcess.running = true
     }
   }
+  Process {
+    id: recoveryProcess
+    command: ["wallpaper-controller", "recover"]
+    onExited: root.refreshActive()
+  }
+  Timer {
+    interval: 2000; repeat: true; running: true
+    onTriggered: if (!recoveryProcess.running) recoveryProcess.running = true
+  }
   Timer { interval: 5000; repeat: true; running: true; onTriggered: root.refreshActive() }
 
   Variants {

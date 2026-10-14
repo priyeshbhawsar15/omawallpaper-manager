@@ -25,7 +25,18 @@ omarchy plugin add https://github.com/priyeshbhawsar15/omawallpaper-manager.git 
 
 Open **Wallpaper Controller** from the Omarchy menu under Style. Stopping the
 renderer persists across automatic rotation and session restore; manually
-cycling or selecting a wallpaper explicitly re-enables it. On a Quattro setup,
+cycling or selecting a wallpaper explicitly re-enables it. The background underneath
+live/static wallpapers is an opaque pure-black PNG and remains black after stop.
+The service polls DPMS/topology every two seconds and rebuilds live surfaces once
+after four seconds of stable, powered-on outputs. `wallpaper-controller restore`
+requests the same delayed recovery on unlock, including when the PID survived but
+its surfaces are stale; duplicate requests are coalesced. Recovery does not rotate,
+change the selection/timestamp/span groups, or override a saved stop. Failed
+launches are not retried continuously; a new topology/wake or explicit restore
+can retry. Helper commands are serialized with an advisory lock. Recovery state
+lives in `~/.local/state/omarchy/wallpaper-controller/recovery.json`.
+
+On a Quattro setup,
 `Super+Alt+W` can be bound to:
 
 ```bash

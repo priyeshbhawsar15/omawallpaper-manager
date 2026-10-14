@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Single owner for live/static wallpapers used by the Quickshell controller."""
+import fcntl
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ STATE = HOME / ".local/state/omarchy/wallpaper-controller"
 ACTIVE = STATE / "active.json"
 PID = STATE / "renderer.pid"
 FRAMES = STATE / "static-frames"
-TRANSPARENT = HOME / ".config/omarchy/backgrounds/wallpaper-controller-transparent.png"
+TRANSPARENT = HOME / ".config/omarchy/backgrounds/wallpaper-controller-black.png"
 LOCK_STATE = STATE / "lock-video.json"
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".m4v", ".mkv"}
 WORKSHOP_CANDIDATES = [
@@ -145,9 +146,10 @@ def read_active():
 
 def ensure_transparent():
     TRANSPARENT.parent.mkdir(parents=True, exist_ok=True)
-    # Qt validates PNG chunks more strictly than some command-line readers.
-    # Generate this asset locally rather than embedding a fragile base64 blob.
-    run(["magick", "-size", "1x1", "xc:none", str(TRANSPARENT)], check=True)
+    # Opaque AMOLED black, not transparency exposing the compositor clear color.
+    # Use a new filename so Qt does not reuse the old cached transparent image.
+    # Keep this behind live surfaces and static frames, including after stop.
+    run(["magick", "-size", "1x1", "xc:#000000", str(TRANSPARENT)], check=True)
     run(["omarchy-theme-bg-set", str(TRANSPARENT)])
 
 
@@ -491,6 +493,37 @@ def settings(enabled=None, minutes=None):
     save_config(config); return config
 
 
+def recover(request=False):
+    """Rebuild surfaces once after a settled wake, never rotate or re-enable."""
+    config = load_config()
+    path = STATE / "recovery.json"
+    try: state = json.loads(path.read_text())
+    except (OSError, ValueError): state = {}
+    outputs = monitors()
+    topology = sorted([[m.get(k) for k in ("name", "width", "height", "x", "y", "scale", "transform")] for m in outputs], key=str)
+    awake = bool(outputs) and all(m.get("dpmsStatus", True) for m in outputs)
+    now = time.time()
+    changed = topology != state.get("topology") or awake != state.get("awake")
+    if changed:
+        state.update(topology=topology, awake=awake, since=now, pending=True)
+    if request and not state.get("pending") and now - state.get("recovered", 0) > 8:
+        state.update(pending=True, since=now)
+    STATE.mkdir(parents=True, exist_ok=True)
+    if not config.get("wallpaperEnabled", True):
+        state["pending"] = False
+    elif awake and now - state.get("since", now) >= 4:
+        entry = entry_by_id(config.get("active", ""), config)
+        if entry and entry.get("valid") and entry.get("kind") == "live" and state.get("pending"):
+            # Save before launch: failed projects must not create a restart loop.
+            state.update(pending=False, recovered=now)
+            path.write_text(json.dumps(state))
+            stop_renderer()
+            launch_live(entry, config)
+            write_active({"kind": "live", "id": entry["id"], "title": entry["title"], "frames": ""})
+    path.write_text(json.dumps(state))
+    return {"pending": state.get("pending", False)}
+
+
 def restore():
     config = load_config()
     if not config.get("wallpaperEnabled", True):
@@ -501,13 +534,12 @@ def restore():
     active = config.get("active", "")
     if active and entry_by_id(active, config) and entry_by_id(active, config).get("valid"):
         entry = entry_by_id(active, config)
-        current = sorted([m["name"] for m in monitors() if m.get("name")])
-        monitors_file = STATE / "monitors.json"
-        saved = []
-        try: saved = json.loads(monitors_file.read_text()) if monitors_file.is_file() else []
-        except Exception: pass
-        if entry.get("kind") == "live" and is_live_running() and saved == current:
-            return {"active": active, "title": entry["title"], "running": True}
+        if entry.get("kind") == "live":
+            # Unlock can arrive before DPMS has restored all surfaces. Never
+            # infer surface health from a surviving renderer PID.
+            recover(request=True)
+            apply_theme(entry)
+            return {"active": active, "title": entry["title"], "pending": True}
         return apply(active, sync_theme=True)
     candidates = [x for x in config.get("cycle", []) if entry_by_id(x, config) and entry_by_id(x, config).get("valid")]
     if candidates: return apply(candidates[0])
@@ -553,6 +585,7 @@ def main(argv):
         elif command == "toggle-cycle": result = toggle_cycle(argv[2])
         elif command == "settings": result = settings(argv[2] if len(argv) > 2 else None, argv[3] if len(argv) > 3 else None)
         elif command == "restore": result = restore()
+        elif command == "recover": result = recover()
         elif command == "lock-cycle": result = lock_cycle()
         elif command == "lock-due": result = lock_due()
         elif command == "lock-restore": result = lock_restore()
@@ -563,6 +596,7 @@ def main(argv):
             stop_renderer()
             config["wallpaperEnabled"] = False
             save_config(config)
+            ensure_transparent()
             write_active({"kind": "none"})
             result = {"stopped": True}
         else: raise RuntimeError("usage: wallpaper-controller {entries|active|apply ID|cycle|due|add-static PATH...|remove-static ID|toggle-cycle ID|settings ENABLED MINUTES|restore|lock-cycle|lock-due|lock-restore|lock-active|lock-pool|migrate-legacy|stop}")
@@ -571,4 +605,8 @@ def main(argv):
         print(json.dumps({"error": str(error)})); sys.exit(1)
 
 
-if __name__ == "__main__": main(sys.argv)
+if __name__ == "__main__":
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "controller.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        main(sys.argv)
