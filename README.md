@@ -27,6 +27,10 @@ Open **Wallpaper Controller** from the Omarchy menu under Style. Stopping the
 renderer persists across automatic rotation and session restore; manually
 cycling or selecting a wallpaper explicitly re-enables it. The background underneath
 live/static wallpapers is an opaque pure-black PNG and remains black after stop.
+The controller also keeps an opaque `#000000` background-layer surface on every
+monitor, so a missing/transparent shell image or failed renderer cannot expose
+the compositor's grey clear color. Static frames draw on that surface; live
+renderer surfaces are launched above it. Disabling the plugin removes its surface.
 The service polls DPMS/topology every two seconds and rebuilds live surfaces once
 after four seconds of stable, powered-on outputs. `wallpaper-controller restore`
 requests the same delayed recovery on unlock, including when the PID survived but

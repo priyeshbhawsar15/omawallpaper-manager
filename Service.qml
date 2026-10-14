@@ -71,13 +71,16 @@ Item {
       required property var modelData
       screen: modelData
       anchors { top: true; bottom: true; left: true; right: true }
-      visible: root.active.kind === "static"
-      color: "transparent"
+      // An opaque desktop surface prevents compositor clear-color grey when
+      // the shell image layer is transparent or the live renderer disappears.
+      visible: true
+      color: "#000000"
       exclusionMode: ExclusionMode.Ignore
       WlrLayershell.namespace: "wallpaper-controller-static"
       WlrLayershell.layer: WlrLayer.Background
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
       Image {
+        visible: root.active.kind === "static"
         anchors.fill: parent
         source: root.active.frames ? "file://" + root.active.frames + "/" + modelData.name + ".png" : ""
         fillMode: Image.Stretch
