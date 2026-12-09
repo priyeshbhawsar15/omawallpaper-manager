@@ -8,10 +8,11 @@ helper_target="$HOME/.local/bin/wallpaper-controller"
 menu_file="$HOME/.config/omarchy/extensions/omarchy-menu.jsonc"
 
 missing=()
-command -v linux-wallpaperengine >/dev/null 2>&1 || missing+=(linux-wallpaperengine-git)
+command -v owe >/dev/null 2>&1 || missing+=(owe)
 command -v aether >/dev/null 2>&1 || missing+=(aether)
 command -v magick >/dev/null 2>&1 || missing+=(imagemagick)
 command -v zenity >/dev/null 2>&1 || missing+=(zenity)
+command -v ffmpeg >/dev/null 2>&1 || missing+=(ffmpeg)
 if ((${#missing[@]})); then
   message="Wallpaper Controller needs: ${missing[*]}. Install them with Omarchy, then reopen the controller."
   printf '%s\n' "$message" >&2

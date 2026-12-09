@@ -66,7 +66,7 @@ Item {
 
   Process {
     id: pickerProcess
-    command: ["zenity", "--file-selection", "--multiple", "--separator=\n", "--title=Add static wallpapers"]
+    command: ["zenity", "--file-selection", "--multiple", "--separator=\n", "--title=Add wallpapers (images or videos)"]
     stdout: StdioCollector {
       onStreamFinished: {
         var paths = text.trim().split("\n").filter(function(path) { return path.length > 0 })

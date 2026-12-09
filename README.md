@@ -1,44 +1,46 @@
 # Wallpaper Controller for Omarchy
 
-An Omarchy Quickshell plugin for rotating Wallpaper Engine projects and static
-images. It can apply a wallpaper per monitor, rotate selected entries, and sync
-the active wallpaper to the system theme with Aether. It regenerates the Aether
-theme when restoring the active wallpaper after startup as well.
+An Omarchy Quickshell plugin for picking and rotating wallpapers: Wallpaper
+Engine video projects, local videos and images. Omarchy's own engine (OWE)
+draws them: the controller hands each choice to `omarchy-theme-bg-set`, so
+videos, stills, multi-monitor spans (`[span] groups` in OWE's
+`~/.config/owe/config.toml`) and the lock screen all follow Omarchy's
+background. It also syncs the theme to the wallpaper with Aether.
 
-**Repository description:** Omarchy wallpaper manager for Wallpaper Engine and static-image rotation with Aether theme sync.
+**Repository description:** Omarchy wallpaper manager for Wallpaper Engine videos, local videos and images, drawn by Omarchy's engine, with rotation and Aether theme sync.
 
 ## Install
 
 Install the runtime requirements first:
 
 ```bash
-omarchy pkg aur add linux-wallpaperengine-git
 omarchy pkg aur add aether
-omarchy pkg add imagemagick zenity
+omarchy pkg add imagemagick zenity ffmpeg
 ```
 
-Then install and enable the plugin:
+`owe` ships with Omarchy. Then install and enable the plugin:
 
 ```bash
 omarchy plugin add https://github.com/priyeshbhawsar15/omawallpaper-manager.git --enable
 ```
 
-Open **Wallpaper Controller** from the Omarchy menu under Style. Stopping the
-renderer persists across automatic rotation and session restore; manually
-cycling or selecting a wallpaper explicitly re-enables it. The background underneath
-live/static wallpapers is an opaque pure-black PNG and remains black after stop.
-The controller also keeps an opaque `#000000` background-layer surface on every
-monitor, so a missing/transparent shell image or failed renderer cannot expose
-the compositor's grey clear color. Static frames draw on that surface; live
-renderer surfaces are launched above it. Disabling the plugin removes its surface.
-The service polls DPMS/topology every two seconds and rebuilds live surfaces once
-after four seconds of stable, powered-on outputs. `wallpaper-controller restore`
-requests the same delayed recovery on unlock, including when the PID survived but
-its surfaces are stale; duplicate requests are coalesced. Recovery does not rotate,
-change the selection/timestamp/span groups, or override a saved stop. Failed
-launches are not retried continuously; a new topology/wake or explicit restore
-can retry. Helper commands are serialized with an advisory lock. Recovery state
-lives in `~/.local/state/omarchy/wallpaper-controller/recovery.json`.
+Open **Wallpaper Controller** from the Omarchy menu under Style.
+
+- **Apply** runs Aether on the wallpaper's preview first, then sets the
+  wallpaper as Omarchy's background last, so a theme switch cannot replace it.
+- **Workshop items:** only `video` projects whose file is a video are listed.
+  Scene and web projects need Wallpaper Engine's renderer, so they are hidden
+  from the picker and skipped by rotation; their ids stay in the config.
+- **Add** takes images and videos (`mp4`, `webm`, `m4v`, `mkv`, `mov`). A
+  video gets a poster frame for the picker and the theme.
+- **Stop** sets an opaque black background and persists across rotation and
+  session restore; selecting or cycling a wallpaper re-enables it.
+- **Restore** (plugin startup) does nothing when Omarchy's background already
+  is the saved wallpaper, so playback never restarts needlessly.
+- **Lock screen:** the controller no longer rotates a separate lock video.
+  The first apply after upgrading clears a lock video an older version set.
+- Helper commands are serialized with an advisory lock. An upgrade stops a
+  `linux-wallpaperengine` an older version started.
 
 On a Quattro setup,
 `Super+Alt+W` can be bound to:
@@ -56,7 +58,7 @@ omarchy plugin remove priyesh.wallpaper-controller
 
 The plugin keeps its selection and rotation state in
 `~/.config/omarchy/wallpaper-controller.json`; removing the plugin does not
-delete that state or your wallpaper files. To stop the renderer and remove the
+delete that state or your wallpaper files. To set a black background and remove the
 installed helper before removal, run:
 
 ```bash
@@ -66,6 +68,4 @@ installed helper before removal, run:
 ## Notes
 
 - The plugin boots a small helper into `~/.local/bin` when Quickshell loads it.
-- Static images are rendered independently for every connected monitor.
-- Wallpaper Engine projects must be installed locally and readable by
-  `linux-wallpaperengine`.
+- Wallpaper Engine projects must be installed locally (Steam Workshop folder).

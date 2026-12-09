@@ -1,8 +1,9 @@
 import Quickshell
 import Quickshell.Io
-import Quickshell.Wayland
 import QtQuick
 
+// Omarchy's engine (OWE) draws the wallpaper. This service restores the
+// saved choice at startup and runs the rotation timer.
 Item {
   id: root
   property var active: ({ kind: "none" })
@@ -18,7 +19,6 @@ Item {
     running: true
     onExited: {
       restoreProcess.running = true
-      lockRestoreProcess.running = true
       root.refreshActive()
     }
   }
@@ -26,10 +26,6 @@ Item {
     id: restoreProcess
     command: ["wallpaper-controller", "restore"]
     onExited: root.refreshActive()
-  }
-  Process {
-    id: lockRestoreProcess
-    command: ["wallpaper-controller", "lock-restore"]
   }
   Process {
     id: activeProcess
@@ -41,52 +37,10 @@ Item {
     command: ["wallpaper-controller", "due"]
     onExited: root.refreshActive()
   }
-  Process {
-    id: lockDueProcess
-    command: ["wallpaper-controller", "lock-due"]
-  }
   Timer {
     interval: 60000
     repeat: true
     running: true
-    onTriggered: {
-      if (!dueProcess.running) dueProcess.running = true
-      if (!lockDueProcess.running) lockDueProcess.running = true
-    }
-  }
-  Process {
-    id: recoveryProcess
-    command: ["wallpaper-controller", "recover"]
-    onExited: root.refreshActive()
-  }
-  Timer {
-    interval: 2000; repeat: true; running: true
-    onTriggered: if (!recoveryProcess.running) recoveryProcess.running = true
-  }
-  Timer { interval: 5000; repeat: true; running: true; onTriggered: root.refreshActive() }
-
-  Variants {
-    model: Quickshell.screens
-    PanelWindow {
-      required property var modelData
-      screen: modelData
-      anchors { top: true; bottom: true; left: true; right: true }
-      // An opaque desktop surface prevents compositor clear-color grey when
-      // the shell image layer is transparent or the live renderer disappears.
-      visible: true
-      color: "#000000"
-      exclusionMode: ExclusionMode.Ignore
-      WlrLayershell.namespace: "wallpaper-controller-static"
-      WlrLayershell.layer: WlrLayer.Background
-      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-      Image {
-        visible: root.active.kind === "static"
-        anchors.fill: parent
-        source: root.active.frames ? "file://" + root.active.frames + "/" + modelData.name + ".png" : ""
-        fillMode: Image.Stretch
-        asynchronous: true
-        cache: false
-      }
-    }
+    onTriggered: if (!dueProcess.running) dueProcess.running = true
   }
 }

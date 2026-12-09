@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Single owner for live/static wallpapers used by the Quickshell controller."""
+"""Picks wallpapers and hands them to Omarchy's engine (OWE), which draws
+videos and stills on every monitor, spans included."""
 import fcntl
 import hashlib
 import json
@@ -15,34 +16,19 @@ HOME = Path.home()
 CONFIG = HOME / ".config/omarchy/wallpaper-controller.json"
 STATE = HOME / ".local/state/omarchy/wallpaper-controller"
 ACTIVE = STATE / "active.json"
-PID = STATE / "renderer.pid"
-FRAMES = STATE / "static-frames"
+# Written by versions that ran linux-wallpaperengine themselves.
+LEGACY_PID = STATE / "renderer.pid"
+POSTERS = STATE / "posters"
 TRANSPARENT = HOME / ".config/omarchy/backgrounds/wallpaper-controller-black.png"
 LOCK_STATE = STATE / "lock-video.json"
-VIDEO_EXTENSIONS = {".mp4", ".webm", ".m4v", ".mkv"}
+CURRENT_BACKGROUND = HOME / ".local/state/omarchy/current/background"
+VIDEO_EXTENSIONS = {".mp4", ".webm", ".m4v", ".mkv", ".mov"}
 WORKSHOP_CANDIDATES = [
     HOME / ".local/share/Steam/steamapps/workshop/content/431960",
     HOME / ".steam/steam/steamapps/workshop/content/431960",
     HOME / ".var/app/com.valvesoftware.Steam/data/Steam/steamapps/workshop/content/431960",
 ]
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
-# The upstream Linux renderer's solid final-composition pass produces an
-# uninitialized white rectangle for these complex Wallpaper Engine scenes.
-# Skip only that incompatible pass; every other wallpaper keeps its normal
-# renderer path and visual effects.
-SOLID_FINAL_FALLBACK_WORKSHOPS = {"3357402729", "3062586648", "2897629925", "3047405322", "3346831410"}
-# Cloudy Mountain's optional media-player scene graph leaves a black thumbnail
-# shell behind on Linux even when its own visibility property is disabled. Its
-# primary scenic composition is object 16; rendering only that object retains
-# the mountain/cloud scene and omits the broken optional overlays.
-OBJECT_ONLY_FALLBACK_WORKSHOPS = {"3357402729": 16}
-# GreenForest. 3 enables a scene-wide blur and camera shake by default. Both
-# make its tree scene look soft and enlarged on the compositor's background
-# surface. Lonely Cat enables HDR, which produces over-bright SDR output.
-PROPERTY_FALLBACK_WORKSHOPS = {
-    "3347344353": {"blur": "false", "camerashake": "false"},
-    "3299228616": {"hdr": "false"},
-}
 
 
 def run(args, check=False):
@@ -66,8 +52,6 @@ def defaults():
         "static": [],
         "active": "",
         "shuffleRemaining": [],
-        "spanGroups": [["DP-6", "DP-4"]],
-        "renderer": {"fps": 30, "compatibility": True},
     }
 
 
@@ -86,6 +70,26 @@ def save_config(data):
     tmp = CONFIG.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n")
     tmp.replace(CONFIG)
+
+
+def media_path(entry):
+    """The file OWE plays for an entry, or None when OWE cannot draw it.
+    A Workshop project counts only when it is a video project whose file is a
+    video; scenes and web projects need Wallpaper Engine's own renderer."""
+    if entry.get("kind") == "static":
+        return entry.get("path") or None
+    project = Path(entry.get("path", "")) / "project.json"
+    try:
+        data = json.loads(project.read_text(errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or str(data.get("type") or "").lower() != "video":
+        return None
+    name = str(data.get("file") or "")
+    target = project.parent / name
+    if not name or target.suffix.lower() not in VIDEO_EXTENSIONS or not target.is_file():
+        return None
+    return str(target)
 
 
 def dynamic_entries():
@@ -116,16 +120,21 @@ def static_entries(config):
     entries = []
     for item in config.get("static", []):
         path = Path(str(item.get("path", ""))).expanduser()
+        video = path.suffix.lower() in VIDEO_EXTENSIONS
+        preview = item.get("preview") if video else str(path)
         entries.append({
             "id": str(item.get("id", "")), "kind": "static", "title": str(item.get("title") or path.name),
-            "path": str(path), "preview": str(path), "type": "image", "valid": path.is_file(),
+            "path": str(path), "preview": preview, "type": "video" if video else "image",
+            "valid": path.is_file(),
         })
     return entries
 
 
 def entries(config=None):
+    """Everything OWE can draw. Scene and web projects are left out of the
+    picker and rotation; their ids stay in the config untouched."""
     config = config or load_config()
-    return dynamic_entries() + static_entries(config)
+    return [entry for entry in dynamic_entries() + static_entries(config) if media_path(entry)]
 
 
 def entry_by_id(entry_id, config=None):
@@ -144,63 +153,39 @@ def read_active():
     except (OSError, json.JSONDecodeError): return {"kind": "none"}
 
 
-def ensure_transparent():
-    TRANSPARENT.parent.mkdir(parents=True, exist_ok=True)
-    # Opaque AMOLED black, not transparency exposing the compositor clear color.
-    # Use a new filename so Qt does not reuse the old cached transparent image.
-    # Keep this behind live surfaces and static frames, including after stop.
-    run(["magick", "-size", "1x1", "xc:#000000", str(TRANSPARENT)], check=True)
-    run(["omarchy-theme-bg-set", str(TRANSPARENT)])
+def set_background(path):
+    """Hand a still or video to Omarchy, which OWE then draws."""
+    result = run(["omarchy-theme-bg-set", str(path)])
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "Omarchy could not set the background")
 
 
-def monitors():
-    result = run(["hyprctl", "monitors", "all", "-j"])
-    try:
-        items = json.loads(result.stdout) if result.returncode == 0 else []
-        return [m for m in items if isinstance(m, dict) and not m.get("disabled", False)]
-    except json.JSONDecodeError:
-        return []
+def current_background():
+    try: return os.path.realpath(CURRENT_BACKGROUND) if CURRENT_BACKGROUND.exists() else None
+    except OSError: return None
 
 
-def is_live_running():
-    try:
-        pid = int(PID.read_text().strip())
-        os.kill(pid, 0)
-        return True
-    except (OSError, ValueError):
-        return False
+def set_black():
+    # Opaque AMOLED black for a stopped wallpaper.
+    if not TRANSPARENT.is_file():
+        TRANSPARENT.parent.mkdir(parents=True, exist_ok=True)
+        run(["magick", "-size", "1x1", "xc:#000000", str(TRANSPARENT)], check=True)
+    set_background(TRANSPARENT)
 
 
-def stop_renderer():
-    # Wallpaper Engine does not always exit promptly after SIGTERM. The
-    # controller is the single owner after migration, so clear every renderer
-    # instance rather than leaving an older background-layer surface behind.
-    pids = set()
-    try: pids.add(int(PID.read_text().strip()))
-    except (OSError, ValueError): pass
-    for proc in Path("/proc").glob("[0-9]*"):
-        try:
-            executable = os.path.basename(os.readlink(proc / "exe"))
-            if executable == "linux-wallpaperengine": pids.add(int(proc.name))
-        except (OSError, ValueError): pass
-    for pid in pids:
-        try: os.killpg(pid, signal.SIGTERM)
-        except OSError:
-            try: os.kill(pid, signal.SIGTERM)
-            except OSError: pass
-    time.sleep(0.25)
-    for pid in pids:
-        try: os.kill(pid, 0)
-        except OSError: continue
-        try: os.killpg(pid, signal.SIGKILL)
-        except OSError:
-            try: os.kill(pid, signal.SIGKILL)
-            except OSError: pass
-    PID.unlink(missing_ok=True)
+def retire_legacy_renderer():
+    """Stop a linux-wallpaperengine an older version of this helper started."""
+    try: pid = int(LEGACY_PID.read_text().strip())
+    except (OSError, ValueError): return
+    try: os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+    LEGACY_PID.unlink(missing_ok=True)
 
 
 def theme_source(entry):
-    if entry["kind"] == "static": return entry["path"]
+    if entry["kind"] == "static" and entry.get("type") != "video": return entry["path"]
     preview = entry.get("preview")
     if not preview or not Path(preview).is_file(): return None
     STATE.mkdir(parents=True, exist_ok=True)
@@ -213,142 +198,15 @@ def apply_theme(entry):
     source = theme_source(entry)
     if source:
         run(["aether", "--generate", source])
-    ensure_transparent()
     return bool(source)
 
 
-def make_static_frames(path, config):
-    FRAMES.mkdir(parents=True, exist_ok=True)
-    output_dir = FRAMES / str(time.time_ns())
-    output_dir.mkdir()
-    active = {}
-    for monitor in monitors():
-        if not monitor.get("name"): continue
-        # Hyprland reports an output's unrotated resolution. PanelWindow and
-        # grim use physical post-transform pixels, so rotate and scale here.
-        scale = float(monitor.get("scale", 1) or 1)
-        width = round(float(monitor.get("width", 1)) / scale)
-        height = round(float(monitor.get("height", 1)) / scale)
-        if int(monitor.get("transform", 0)) in (1, 3): width, height = height, width
-        copy = dict(monitor)
-        copy["renderWidth"], copy["renderHeight"] = max(1, width), max(1, height)
-        active[monitor["name"]] = copy
-    groups = [[name for name in group if name in active] for group in config.get("spanGroups", [])]
-    grouped = {name for group in groups for name in group}
-    # A new directory is published only after every output frame is complete.
-    # This prevents Quickshell from decoding a side-monitor image while
-    # ImageMagick is still writing it.
-    work = groups + [[name] for name in active if name not in grouped]
-    for group in work:
-        group_monitors = [active[name] for name in group]
-        min_x = min(m.get("x", 0) for m in group_monitors); min_y = min(m.get("y", 0) for m in group_monitors)
-        max_x = max(m.get("x", 0) + m["renderWidth"] for m in group_monitors); max_y = max(m.get("y", 0) + m["renderHeight"] for m in group_monitors)
-        canvas_w, canvas_h = max_x - min_x, max_y - min_y
-        canvas = output_dir / ("canvas-" + "-".join(group) + ".png")
-        result = run(["magick", path, "-auto-orient", "-resize", f"{canvas_w}x{canvas_h}^", "-gravity", "center", "-extent", f"{canvas_w}x{canvas_h}", str(canvas)])
-        if result.returncode != 0: raise RuntimeError(result.stderr.strip() or "ImageMagick could not prepare wallpaper")
-        for monitor in group_monitors:
-            x, y = monitor.get("x", 0) - min_x, monitor.get("y", 0) - min_y
-            output = output_dir / (monitor["name"] + ".png")
-            result = run(["magick", str(canvas), "-crop", f"{monitor['renderWidth']}x{monitor['renderHeight']}+{x}+{y}", "+repage", str(output)])
-            if result.returncode != 0: raise RuntimeError(result.stderr.strip() or "ImageMagick could not crop wallpaper")
-        canvas.unlink(missing_ok=True)
-    for old in FRAMES.glob("*.png"): old.unlink(missing_ok=True)
-    for old in FRAMES.iterdir():
-        if old.is_dir() and old != output_dir and old.stat().st_mtime < time.time() - 3600:
-            for child in old.iterdir(): child.unlink(missing_ok=True)
-            old.rmdir()
-    return output_dir
-
-
-def launch_live(entry, config):
-    root = workshop()
-    if not root: raise RuntimeError("Wallpaper Engine workshop folder was not found")
-    project = root / entry["workshopId"]
-    if not project.is_dir(): raise RuntimeError("Selected Wallpaper Engine project is no longer installed")
-    current = {m["name"] for m in monitors() if m.get("name")}
-    renderer = config.get("renderer", {})
-    args = ["linux-wallpaperengine", "--silent", "--fps", str(renderer.get("fps", 30)), "--layer", "background"]
-    if renderer.get("compatibility", True): args += ["--disable-particles", "--disable-parallax", "--disable-mouse"]
-    fallback_ids = renderer.get("skipSolidFinalFor", SOLID_FINAL_FALLBACK_WORKSHOPS)
-    if isinstance(fallback_ids, (list, tuple, set)) and entry["workshopId"] in {str(item) for item in fallback_ids}:
-        args += ["--render-debug", "no-solid-final"]
-    object_only = renderer.get("objectOnlyFor", OBJECT_ONLY_FALLBACK_WORKSHOPS)
-    if isinstance(object_only, dict) and entry["workshopId"] in object_only:
-        try:
-            object_id = int(object_only[entry["workshopId"]])
-            args += ["--render-debug", "object=" + str(object_id)]
-        except (TypeError, ValueError):
-            pass
-    property_fallbacks = renderer.get("propertiesFor", PROPERTY_FALLBACK_WORKSHOPS)
-    if isinstance(property_fallbacks, dict):
-        properties = property_fallbacks.get(entry["workshopId"], {})
-        if isinstance(properties, dict):
-            for name, value in properties.items():
-                args += ["--set-property", str(name) + "=" + str(value)]
-    claimed = set()
-    for group in config.get("spanGroups", []):
-        available = [name for name in group if name in current]
-        if len(available) > 1:
-            args += ["--screen-span", ",".join(available), "--bg", str(project), "--scaling", "fill"]
-            claimed.update(available)
-    for name in sorted(current - claimed):
-        args += ["--screen-root", name, "--bg", str(project), "--scaling", "fill"]
-        if renderer.get("compatibility", True): args += ["--clamp", "border"]
-    if not current: raise RuntimeError("No active Hyprland monitors found")
-    proc = subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    STATE.mkdir(parents=True, exist_ok=True); PID.write_text(str(proc.pid) + "\n")
-    try: (STATE / "monitors.json").write_text(json.dumps(sorted(list(current))) + "\n")
-    except Exception: pass
-
-
-def get_lock_video_pool():
-    videos = set()
-    lock_videos_dir = HOME / ".config/omarchy/lock-videos"
-    if lock_videos_dir.is_dir():
-        for p in lock_videos_dir.glob("*"):
-            try:
-                resolved = p.resolve()
-                if resolved.is_file() and resolved.suffix.lower() in VIDEO_EXTENSIONS:
-                    videos.add(str(resolved))
-            except Exception:
-                pass
-
-    root = workshop()
-    if root and root.is_dir():
-        for item in root.iterdir():
-            pjson = item / "project.json"
-            if item.is_dir() and pjson.is_file():
-                try:
-                    data = json.loads(pjson.read_text(errors="replace"))
-                    file_prop = data.get("file", "")
-                    wp_type = str(data.get("type", "")).lower()
-                    target_file = item / file_prop if file_prop else None
-                    if target_file and target_file.is_file() and target_file.suffix.lower() in VIDEO_EXTENSIONS:
-                        videos.add(str(target_file.resolve()))
-                    elif wp_type == "video":
-                        vfile = next((p for p in item.glob("*") if p.suffix.lower() in VIDEO_EXTENSIONS), None)
-                        if vfile:
-                            videos.add(str(vfile.resolve()))
-                except Exception:
-                    pass
-    return sorted(list(videos))
-
-
 def load_lock_state():
-    defaults = {
-        "activeVideo": "",
-        "lastChanged": 0,
-        "intervalMinutes": 30,
-        "shuffleRemaining": [],
-    }
     try:
         data = json.loads(LOCK_STATE.read_text())
-        if isinstance(data, dict):
-            defaults.update(data)
+        return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
-        pass
-    return defaults
+        return {}
 
 
 def save_lock_state(data):
@@ -358,84 +216,35 @@ def save_lock_state(data):
     tmp.replace(LOCK_STATE)
 
 
-def _do_apply_lock_video(video_path):
-    time.sleep(1.0)
-    cmd = ["omarchy-shell", "lock", "setVideo", video_path]
-    for _ in range(15):
-        try:
-            res = run(cmd)
-            if res.returncode == 0 and res.stdout.strip() == "ok":
-                break
-        except Exception:
-            pass
-        time.sleep(0.5)
-
-
-def apply_lock_video(video_path):
-    import threading
-    t = threading.Thread(target=_do_apply_lock_video, args=(video_path,), daemon=False)
-    t.start()
-
-
-def lock_cycle():
-    pool = get_lock_video_pool()
-    if not pool:
-        return {"activeVideo": None, "reason": "no videos found"}
-    state = load_lock_state()
-    active = state.get("activeVideo", "")
-    remaining = [v for v in state.get("shuffleRemaining", []) if v in pool and v != active]
-    if not remaining:
-        remaining = [v for v in pool if v != active] or pool[:]
-        random.SystemRandom().shuffle(remaining)
-    next_video = remaining.pop(0)
-    state["activeVideo"] = next_video
-    state["shuffleRemaining"] = remaining
-    state["lastChanged"] = int(time.time())
-    save_lock_state(state)
-    apply_lock_video(next_video)
-    return {"activeVideo": next_video}
-
-
-def lock_due():
-    state = load_lock_state()
-    pool = get_lock_video_pool()
-    if not pool:
-        return {"due": False}
-    interval_seconds = max(5, min(1440, int(state.get("intervalMinutes", 30)))) * 60
-    if not state.get("activeVideo") or int(time.time()) - int(state.get("lastChanged", 0)) >= interval_seconds:
-        return lock_cycle()
-    return {"due": False}
-
-
-def lock_restore():
-    state = load_lock_state()
-    active = state.get("activeVideo", "")
-    if active and Path(active).is_file():
-        apply_lock_video(active)
-        return {"activeVideo": active}
-    return lock_cycle()
+def clear_lock_video():
+    """Older versions set Lock Explorer's lock video on their own rotation.
+    Clear it once, so the lock shows the desktop's wallpaper again."""
+    if not load_lock_state().get("activeVideo"): return
+    result = run(["omarchy-shell", "lock", "clearVideo"])
+    if result.returncode == 0 and result.stdout.strip() == "ok":
+        LOCK_STATE.unlink(missing_ok=True)
 
 
 def apply(entry_id, sync_theme=True):
     config = load_config(); entry = entry_by_id(entry_id, config)
     if not entry or not entry.get("valid"): raise RuntimeError("That wallpaper is unavailable")
-    stop_renderer(); ensure_transparent()
-    frames = ""
-    if entry["kind"] == "live": launch_live(entry, config)
-    else: frames = str(make_static_frames(entry["path"], config))
-    # Applying a wallpaper is the explicit action that re-enables the renderer
-    # after it has been stopped.
+    media = media_path(entry)
+    retire_legacy_renderer()
+    # Applying a wallpaper is the explicit action that re-enables it after a stop.
     config["wallpaperEnabled"] = True
     config["active"] = entry_id; config["lastChanged"] = int(time.time()); save_config(config)
-    write_active({"kind": entry["kind"], "id": entry_id, "frames": frames, "title": entry["title"]})
+    write_active({"kind": entry["kind"], "id": entry_id, "media": media, "title": entry["title"]})
+    clear_lock_video()
     themed = apply_theme(entry) if sync_theme else False
+    # Last, so a theme switch's own background never wins.
+    set_background(media)
     return {"active": entry_id, "title": entry["title"], "themed": themed}
 
 
 def cycle():
     config = load_config()
-    # Cycling is an explicit user action, so it must re-enable a renderer that
-    # was persistently stopped. Automatic rotation remains blocked in due().
+    # Cycling is an explicit user action, so it must re-enable a wallpaper
+    # that was persistently stopped. Automatic rotation remains blocked in due().
     valid = [entry["id"] for entry in entries(config) if entry.get("valid") and entry["id"] in config.get("cycle", [])]
     if not valid: raise RuntimeError("Select at least one available wallpaper for rotation")
     remaining = [item for item in config.get("shuffleRemaining", []) if item in valid and item != config.get("active")]
@@ -454,13 +263,24 @@ def due():
     return {"due": False}
 
 
+def make_poster(path, ident):
+    """A still frame of a local video for the picker and the theme."""
+    POSTERS.mkdir(parents=True, exist_ok=True)
+    target = POSTERS / (ident.replace(":", "-") + ".png")
+    result = run(["ffmpeg", "-v", "error", "-y", "-i", str(path), "-vf", "thumbnail", "-frames:v", "1", str(target)])
+    return str(target) if result.returncode == 0 and target.is_file() else None
+
+
 def add_static(paths):
     config = load_config(); known = {str(x.get("path")) for x in config.get("static", [])}; added = []
     for raw in paths:
         path = Path(raw).expanduser().resolve()
-        if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS or str(path) in known: continue
+        suffix = path.suffix.lower()
+        if not path.is_file() or suffix not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS or str(path) in known: continue
         ident = "static:" + hashlib.sha256(str(path).encode()).hexdigest()[:16]
-        config["static"].append({"id": ident, "path": str(path), "title": path.stem})
+        item = {"id": ident, "path": str(path), "title": path.stem}
+        if suffix in VIDEO_EXTENSIONS: item["preview"] = make_poster(path, ident)
+        config["static"].append(item)
         added.append(ident); known.add(str(path))
     save_config(config); return {"added": added}
 
@@ -493,57 +313,24 @@ def settings(enabled=None, minutes=None):
     save_config(config); return config
 
 
-def recover(request=False):
-    """Rebuild surfaces once after a settled wake, never rotate or re-enable."""
-    config = load_config()
-    path = STATE / "recovery.json"
-    try: state = json.loads(path.read_text())
-    except (OSError, ValueError): state = {}
-    outputs = monitors()
-    topology = sorted([[m.get(k) for k in ("name", "width", "height", "x", "y", "scale", "transform")] for m in outputs], key=str)
-    awake = bool(outputs) and all(m.get("dpmsStatus", True) for m in outputs)
-    now = time.time()
-    changed = topology != state.get("topology") or awake != state.get("awake")
-    if changed:
-        state.update(topology=topology, awake=awake, since=now, pending=True)
-    if request and not state.get("pending") and now - state.get("recovered", 0) > 8:
-        state.update(pending=True, since=now)
-    STATE.mkdir(parents=True, exist_ok=True)
-    if not config.get("wallpaperEnabled", True):
-        state["pending"] = False
-    elif awake and now - state.get("since", now) >= 4:
-        entry = entry_by_id(config.get("active", ""), config)
-        if entry and entry.get("valid") and entry.get("kind") == "live" and state.get("pending"):
-            # Save before launch: failed projects must not create a restart loop.
-            state.update(pending=False, recovered=now)
-            path.write_text(json.dumps(state))
-            stop_renderer()
-            launch_live(entry, config)
-            write_active({"kind": "live", "id": entry["id"], "title": entry["title"], "frames": ""})
-    path.write_text(json.dumps(state))
-    return {"pending": state.get("pending", False)}
-
-
 def restore():
+    """Put the saved choice back on screen. Nothing happens when Omarchy's
+    background already is that wallpaper, so playback never restarts."""
     config = load_config()
     if not config.get("wallpaperEnabled", True):
-        stop_renderer()
-        ensure_transparent()
+        retire_legacy_renderer()
+        if current_background() != os.path.realpath(TRANSPARENT): set_black()
         write_active({"kind": "none"})
         return {"active": None, "disabled": True}
     active = config.get("active", "")
-    if active and entry_by_id(active, config) and entry_by_id(active, config).get("valid"):
-        entry = entry_by_id(active, config)
-        if entry.get("kind") == "live":
-            # Unlock can arrive before DPMS has restored all surfaces. Never
-            # infer surface health from a surviving renderer PID.
-            recover(request=True)
-            apply_theme(entry)
-            return {"active": active, "title": entry["title"], "pending": True}
+    entry = entry_by_id(active, config) if active else None
+    if entry and entry.get("valid"):
+        if current_background() == os.path.realpath(media_path(entry)):
+            return {"active": active, "title": entry["title"], "unchanged": True}
         return apply(active, sync_theme=True)
     candidates = [x for x in config.get("cycle", []) if entry_by_id(x, config) and entry_by_id(x, config).get("valid")]
     if candidates: return apply(candidates[0])
-    ensure_transparent(); write_active({"kind": "none"}); return {"active": None}
+    write_active({"kind": "none"}); return {"active": None}
 
 
 def migrate_legacy():
@@ -585,21 +372,15 @@ def main(argv):
         elif command == "toggle-cycle": result = toggle_cycle(argv[2])
         elif command == "settings": result = settings(argv[2] if len(argv) > 2 else None, argv[3] if len(argv) > 3 else None)
         elif command == "restore": result = restore()
-        elif command == "recover": result = recover()
-        elif command == "lock-cycle": result = lock_cycle()
-        elif command == "lock-due": result = lock_due()
-        elif command == "lock-restore": result = lock_restore()
-        elif command == "lock-active": result = load_lock_state()
-        elif command == "lock-pool": result = {"pool": get_lock_video_pool()}
         elif command == "migrate-legacy": result = migrate_legacy()
         elif command == "stop":
-            stop_renderer()
+            retire_legacy_renderer()
             config["wallpaperEnabled"] = False
             save_config(config)
-            ensure_transparent()
+            set_black()
             write_active({"kind": "none"})
             result = {"stopped": True}
-        else: raise RuntimeError("usage: wallpaper-controller {entries|active|apply ID|cycle|due|add-static PATH...|remove-static ID|toggle-cycle ID|settings ENABLED MINUTES|restore|lock-cycle|lock-due|lock-restore|lock-active|lock-pool|migrate-legacy|stop}")
+        else: raise RuntimeError("usage: wallpaper-controller {entries|active|apply ID|cycle|due|add-static PATH...|remove-static ID|toggle-cycle ID|settings ENABLED MINUTES|restore|migrate-legacy|stop}")
         print(json.dumps(result, ensure_ascii=False))
     except (RuntimeError, IndexError, ValueError) as error:
         print(json.dumps({"error": str(error)})); sys.exit(1)
