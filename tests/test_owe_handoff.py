@@ -30,6 +30,7 @@ class Handoff(unittest.TestCase):
         state = self.root / "state"
         self.link = self.root / "current/background"
         self.calls: list[list[str]] = []
+        self.envs: dict[str, dict | None] = {}
         for name, value in {
             "CONFIG": self.root / "config.json",
             "STATE": state,
@@ -50,8 +51,9 @@ class Handoff(unittest.TestCase):
         (self.ws / ident).mkdir(parents=True)
         (self.ws / ident / "project.json").write_text(json.dumps(data))
 
-    def fake_run(self, args, check=False):
+    def fake_run(self, args, check=False, env=None):
         self.calls.append([str(a) for a in args])
+        self.envs[str(args[0])] = env
         # magick and ffmpeg write their output as the last argument.
         if args[0] in ("magick", "ffmpeg"):
             Path(args[-1]).parent.mkdir(parents=True, exist_ok=True)
@@ -91,13 +93,31 @@ class Handoff(unittest.TestCase):
         self.assertEqual(result["active"], "we:111")
         self.assertEqual(c.load_config()["cycle"], ["we:222", "we:333", "we:111"], "scene entries stay in the config")
 
-    def test_theme_before_background(self):
+    def test_background_before_theme(self):
+        # The wallpaper shows at once; the theme catches up after it.
         self.save()
         c.apply("we:111")
         names = [call[0] for call in self.calls]
         self.assertIn("aether", names)
-        self.assertLess(names.index("aether"), names.index("omarchy-theme-bg-set"))
-        self.assertEqual(self.calls[-1][0], "omarchy-theme-bg-set", "the background is set last")
+        self.assertLess(names.index("omarchy-theme-bg-set"), names.index("aether"))
+
+    def test_theme_leaves_background_alone(self):
+        # aether would otherwise switch the background to its preview image.
+        self.save()
+        c.apply("we:111")
+        env = self.envs["aether"] or {}
+        shim = Path(env.get("PATH", "").split(":")[0]) / "omarchy-shell"
+        self.assertEqual(shim, c.AETHER_SHIMS / "omarchy-shell")
+        self.assertTrue(env.get("WALLPAPER_CONTROLLER_OMARCHY_SHELL"))
+        self.assertEqual(self.bg_sets(), [str(self.ws / "111/clip.mp4")])
+
+    def test_aether_shim_drops_only_background_switches(self):
+        shim = str(c.AETHER_SHIMS / "omarchy-shell")
+        env = {"PATH": "/usr/bin:/bin", "WALLPAPER_CONTROLLER_OMARCHY_SHELL": "/bin/echo"}
+        dropped = subprocess.run([shim, "shell", "switchBackground", "/x.png"], env=env, capture_output=True, text=True)
+        self.assertEqual((dropped.returncode, dropped.stdout), (0, "ok\n"))
+        passed = subprocess.run([shim, "shell", "applyTheme", "abc"], env=env, capture_output=True, text=True)
+        self.assertEqual(passed.stdout, "shell applyTheme abc\n")
 
     def test_restore_noop_when_current(self):
         self.save(active="we:111")

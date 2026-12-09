@@ -26,8 +26,10 @@ omarchy plugin add https://github.com/priyeshbhawsar15/omawallpaper-manager.git 
 
 Open **Wallpaper Controller** from the Omarchy menu under Style.
 
-- **Apply** runs Aether on the wallpaper's preview first, then sets the
-  wallpaper as Omarchy's background last, so a theme switch cannot replace it.
+- **Apply** sets the wallpaper as Omarchy's background first, so it shows at
+  once, then runs Aether on the wallpaper's preview. Aether runs with
+  `bin/aether-shims/omarchy-shell` first on its PATH, which drops Aether's
+  switch to its own preview image and passes every other shell call through.
 - **Workshop items:** only `video` projects whose file is a video are listed.
   Scene and web projects need Wallpaper Engine's renderer, so they are hidden
   from the picker and skipped by rotation; their ids stay in the config.

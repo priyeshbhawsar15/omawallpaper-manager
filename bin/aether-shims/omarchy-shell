@@ -1,0 +1,9 @@
+#!/bin/bash
+# On PATH only while the controller runs aether: the controller has already
+# set the wallpaper, so drop aether's switch to its preview image and pass
+# every other shell call through.
+if [[ $1 == shell && $2 == switchBackground ]]; then
+  echo ok
+  exit 0
+fi
+exec "${WALLPAPER_CONTROLLER_OMARCHY_SHELL:-omarchy-shell}" "$@"

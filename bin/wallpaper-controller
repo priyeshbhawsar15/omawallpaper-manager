@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,6 +23,8 @@ POSTERS = STATE / "posters"
 TRANSPARENT = HOME / ".config/omarchy/backgrounds/wallpaper-controller-black.png"
 LOCK_STATE = STATE / "lock-video.json"
 CURRENT_BACKGROUND = HOME / ".local/state/omarchy/current/background"
+# Put first on PATH while aether runs, so it leaves the wallpaper alone.
+AETHER_SHIMS = Path(__file__).resolve().parent / "aether-shims"
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".m4v", ".mkv", ".mov"}
 WORKSHOP_CANDIDATES = [
     HOME / ".local/share/Steam/steamapps/workshop/content/431960",
@@ -31,8 +34,8 @@ WORKSHOP_CANDIDATES = [
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
 
 
-def run(args, check=False):
-    return subprocess.run(args, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def run(args, check=False, env=None):
+    return subprocess.run(args, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
 
 
 def workshop():
@@ -197,7 +200,12 @@ def theme_source(entry):
 def apply_theme(entry):
     source = theme_source(entry)
     if source:
-        run(["aether", "--generate", source])
+        # The wallpaper is already on screen; aether would replace it with
+        # its own preview image, so its background switch goes to the shim.
+        env = dict(os.environ)
+        env["WALLPAPER_CONTROLLER_OMARCHY_SHELL"] = shutil.which("omarchy-shell") or "omarchy-shell"
+        env["PATH"] = str(AETHER_SHIMS) + os.pathsep + env.get("PATH", "")
+        run(["aether", "--generate", source], env=env)
     return bool(source)
 
 
@@ -235,9 +243,9 @@ def apply(entry_id, sync_theme=True):
     config["active"] = entry_id; config["lastChanged"] = int(time.time()); save_config(config)
     write_active({"kind": entry["kind"], "id": entry_id, "media": media, "title": entry["title"]})
     clear_lock_video()
-    themed = apply_theme(entry) if sync_theme else False
-    # Last, so a theme switch's own background never wins.
+    # First, so the wallpaper shows at once; the theme follows a few seconds later.
     set_background(media)
+    themed = apply_theme(entry) if sync_theme else False
     return {"active": entry_id, "title": entry["title"], "themed": themed}
 
 
