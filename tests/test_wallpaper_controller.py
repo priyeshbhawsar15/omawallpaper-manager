@@ -18,28 +18,28 @@ SPEC.loader.exec_module(controller)
 
 
 class CycleTests(unittest.TestCase):
-    def test_manual_cycle_reenables_stopped_wallpaper_engine(self) -> None:
+    def test_manual_cycle_reenables_stopped_wallpaper(self) -> None:
         config = {
             "wallpaperEnabled": False,
-            "active": "we:current",
-            "cycle": ["we:current", "we:next"],
-            "shuffleRemaining": ["we:next"],
+            "active": "folder:current",
+            "cycle": ["folder:current", "folder:next"],
+            "shuffleRemaining": ["folder:next"],
         }
         available = [
-            {"id": "we:current", "valid": True},
-            {"id": "we:next", "valid": True},
+            {"id": "folder:current", "kind": "folder", "valid": True},
+            {"id": "folder:next", "kind": "folder", "valid": True},
         ]
 
         with (
             mock.patch.object(controller, "load_config", return_value=config),
             mock.patch.object(controller, "entries", return_value=available),
             mock.patch.object(controller, "save_config"),
-            mock.patch.object(controller, "apply", return_value={"active": "we:next"}) as apply,
+            mock.patch.object(controller, "apply", return_value={"active": "folder:next"}) as apply,
         ):
             result = controller.cycle()
 
-        self.assertEqual(result, {"active": "we:next"})
-        apply.assert_called_once_with("we:next")
+        self.assertEqual(result, {"active": "folder:next"})
+        apply.assert_called_once_with("folder:next")
 
     def test_automatic_rotation_remains_blocked_after_stop(self) -> None:
         with (

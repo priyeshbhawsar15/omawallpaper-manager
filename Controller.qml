@@ -25,7 +25,9 @@ Item {
   readonly property color accent: Commons.Color.accent
   readonly property string fontFamily: Commons.Style.font.menuFamily
 
-  function open() { opened = true; reload() }
+  property var folders: []
+
+  function open() { opened = true; reload(); if (!scanProcess.running) scanProcess.running = true }
   function close() { opened = false }
   function reload() { if (!listProcess.running) listProcess.running = true }
   function run(args) { commandProcess.command = ["wallpaper-controller"].concat(args); commandProcess.running = true }
@@ -34,6 +36,11 @@ Item {
     reopenAfterPicker = true
     opened = false
     Qt.callLater(function() { pickerProcess.running = true })
+  }
+  function pickFolder() {
+    reopenAfterPicker = true
+    opened = false
+    Qt.callLater(function() { folderPickerProcess.running = true })
   }
 
   IpcHandler {
@@ -52,6 +59,7 @@ Item {
           var response = JSON.parse(text)
           if (Array.isArray(response.entries)) root.entries = response.entries
           if (Array.isArray(response.cycle)) root.cycleEntries = response.cycle
+          if (Array.isArray(response.folders)) root.folders = response.folders
           root.activeId = String(response.active || "")
           if (response.settings) {
             root.rotationEnabled = response.settings.rotationEnabled === true
@@ -63,6 +71,29 @@ Item {
   }
 
   Process { id: commandProcess; onExited: root.reload() }
+
+  // New files in the watched folders get their posters here.
+  Process { id: scanProcess; command: ["wallpaper-controller", "scan"]; onExited: root.reload() }
+
+  Process {
+    id: folderPickerProcess
+    command: ["zenity", "--file-selection", "--directory", "--title=Watch a wallpaper folder"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var path = text.trim()
+        if (path.length) root.run(["add-folder", path])
+      }
+    }
+    onExited: {
+      if (!root.reopenAfterPicker) return
+      Qt.callLater(function() {
+        root.reopenAfterPicker = false
+        root.opened = true
+        root.reload()
+        if (!scanProcess.running) scanProcess.running = true
+      })
+    }
+  }
 
   Process {
     id: pickerProcess
@@ -120,7 +151,8 @@ Item {
             font.bold: true
             Layout.fillWidth: true
           }
-          Ui.Button { text: "Add images"; bordered: true; onClicked: root.pickStaticImages() }
+          Ui.Button { text: "Add folder"; bordered: true; onClicked: root.pickFolder() }
+          Ui.Button { text: "Add files"; bordered: true; onClicked: root.pickStaticImages() }
           Ui.Button { text: "Next"; bordered: true; onClicked: root.run(["cycle"]) }
           Ui.Button { text: "Close"; bordered: true; onClicked: root.close() }
         }
@@ -156,7 +188,8 @@ Item {
         }
 
         Text {
-          text: "Click a card to apply it. Toggle the marker to include it in the shuffle rotation. Long-press a static image to remove it."
+          text: (root.folders.length ? "Watching " + root.folders.join(", ") + ": new videos and images there join the rotation by themselves. " : "")
+            + "Click a card to apply it. Toggle the marker to take it in or out of the shuffle rotation. Long-press an added file to remove it."
           color: Qt.darker(root.foreground, 1.35)
           font.family: root.fontFamily
           font.pixelSize: Commons.Style.font.caption

@@ -3,7 +3,8 @@ import Quickshell.Io
 import QtQuick
 
 // Omarchy's engine (OWE) draws the wallpaper. This service restores the
-// saved choice at startup and runs the rotation timer.
+// saved choice at startup, watches the wallpaper folders and runs the
+// rotation timer.
 Item {
   id: root
   property var active: ({ kind: "none" })
@@ -37,10 +38,20 @@ Item {
     command: ["wallpaper-controller", "due"]
     onExited: root.refreshActive()
   }
+  // Probes files new to the watched folders and makes their posters, so they
+  // join the rotation and show in the picker without any other step.
+  Process {
+    id: scanProcess
+    command: ["wallpaper-controller", "scan"]
+  }
   Timer {
     interval: 60000
     repeat: true
     running: true
-    onTriggered: if (!dueProcess.running) dueProcess.running = true
+    triggeredOnStart: true
+    onTriggered: {
+      if (!scanProcess.running) scanProcess.running = true
+      if (!dueProcess.running) dueProcess.running = true
+    }
   }
 }

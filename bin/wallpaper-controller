@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Picks wallpapers and hands them to Omarchy's engine (OWE), which draws
-videos and stills on every monitor, spans included."""
+videos and stills on every monitor, spans included.
+
+Wallpapers come from watched folders (every playable video or image in them,
+new files included, joins the rotation by itself) and from files added one by
+one."""
 import fcntl
 import hashlib
 import json
 import os
 import random
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -17,32 +20,21 @@ HOME = Path.home()
 CONFIG = HOME / ".config/omarchy/wallpaper-controller.json"
 STATE = HOME / ".local/state/omarchy/wallpaper-controller"
 ACTIVE = STATE / "active.json"
-# Written by versions that ran linux-wallpaperengine themselves.
-LEGACY_PID = STATE / "renderer.pid"
 POSTERS = STATE / "posters"
+# What ffprobe made of each watched file, keyed by path, size and mtime.
+MEDIA_CACHE = STATE / "media.json"
+MEDIA_LOCK = STATE / "media.lock"
 TRANSPARENT = HOME / ".config/omarchy/backgrounds/wallpaper-controller-black.png"
 LOCK_STATE = STATE / "lock-video.json"
 CURRENT_BACKGROUND = HOME / ".local/state/omarchy/current/background"
 # Put first on PATH while aether runs, so it leaves the wallpaper alone.
 AETHER_SHIMS = Path(__file__).resolve().parent / "aether-shims"
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".m4v", ".mkv", ".mov"}
-WORKSHOP_CANDIDATES = [
-    HOME / ".local/share/Steam/steamapps/workshop/content/431960",
-    HOME / ".steam/steam/steamapps/workshop/content/431960",
-    HOME / ".var/app/com.valvesoftware.Steam/data/Steam/steamapps/workshop/content/431960",
-]
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
 
 
 def run(args, check=False, env=None):
     return subprocess.run(args, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-
-
-def workshop():
-    for candidate in WORKSHOP_CANDIDATES:
-        if candidate.is_dir():
-            return candidate
-    return None
 
 
 def defaults():
@@ -53,9 +45,25 @@ def defaults():
         "intervalMinutes": 30,
         "cycle": [],
         "static": [],
+        "folders": [],
+        "excluded": [],
         "active": "",
         "shuffleRemaining": [],
     }
+
+
+# Left by versions that listed Steam Wallpaper Engine projects.
+RETIRED_KEYS = ("renderer", "spanGroups", "migratedLegacy")
+
+
+def drop_workshop(config):
+    """Forget Wallpaper Engine projects (ids "we:...") and the settings that
+    only their renderer read."""
+    for key in RETIRED_KEYS: config.pop(key, None)
+    for key in ("cycle", "shuffleRemaining", "excluded"):
+        config[key] = [item for item in config.get(key, []) if not str(item).startswith("we:")]
+    if str(config.get("active", "")).startswith("we:"): config["active"] = ""
+    return config
 
 
 def load_config():
@@ -65,7 +73,7 @@ def load_config():
         if isinstance(saved, dict): data.update(saved)
     except (OSError, json.JSONDecodeError):
         pass
-    return data
+    return drop_workshop(data)
 
 
 def save_config(data):
@@ -76,47 +84,136 @@ def save_config(data):
 
 
 def media_path(entry):
-    """The file OWE plays for an entry, or None when OWE cannot draw it.
-    A Workshop project counts only when it is a video project whose file is a
-    video; scenes and web projects need Wallpaper Engine's own renderer."""
-    if entry.get("kind") == "static":
-        return entry.get("path") or None
-    project = Path(entry.get("path", "")) / "project.json"
+    """The file OWE plays for an entry."""
+    return entry.get("path") or None
+
+
+def folder_paths(config):
+    return [Path(os.path.expanduser(str(item))) for item in config.get("folders", [])]
+
+
+def folder_files(config):
+    """Every video and image under the watched folders, hidden files left out."""
+    seen = set(); files = []
+    for folder in folder_paths(config):
+        if not folder.is_dir(): continue
+        for path in sorted(folder.rglob("*")):
+            if any(part.startswith(".") for part in path.relative_to(folder).parts): continue
+            if path.suffix.lower() not in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS or not path.is_file(): continue
+            resolved = path.resolve()
+            if resolved in seen: continue
+            seen.add(resolved); files.append(resolved)
+    return files
+
+
+def folder_id(path):
+    return "folder:" + hashlib.sha256(str(path).encode()).hexdigest()[:16]
+
+
+def load_cache():
     try:
-        data = json.loads(project.read_text(errors="replace"))
+        data = json.loads(MEDIA_CACHE.read_text())
+        return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict) or str(data.get("type") or "").lower() != "video":
-        return None
-    name = str(data.get("file") or "")
-    target = project.parent / name
-    if not name or target.suffix.lower() not in VIDEO_EXTENSIONS or not target.is_file():
-        return None
-    return str(target)
+        return {}
 
 
-def dynamic_entries():
-    root = workshop()
-    if not root: return []
-    entries = []
-    for item in root.iterdir():
-        project = item / "project.json"
-        if not item.is_dir() or not project.is_file(): continue
-        try:
-            data = json.loads(project.read_text(errors="replace"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
-        preview = data.get("preview", "")
-        preview_path = item / preview if preview else None
-        if not preview_path or not preview_path.is_file():
-            preview_path = next((p for p in item.glob("preview.*") if p.suffix.lower() in IMAGE_EXTENSIONS), None)
+def merge_cache(updates, keep=None):
+    """Write probe results; keep, when given, prunes files that are gone."""
+    if not updates and keep is None: return
+    STATE.mkdir(parents=True, exist_ok=True)
+    with MEDIA_LOCK.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache = load_cache(); cache.update(updates)
+        if keep is not None: cache = {key: value for key, value in cache.items() if key in keep}
+        tmp = MEDIA_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache, indent=1) + "\n")
+        tmp.replace(MEDIA_CACHE)
+
+
+def stamp(path):
+    info = path.stat()
+    return {"size": info.st_size, "mtime": int(info.st_mtime)}
+
+
+def cached(cache, path):
+    record = cache.get(str(path))
+    try: current = stamp(path)
+    except OSError: return None
+    if isinstance(record, dict) and all(record.get(key) == value for key, value in current.items()): return record
+    return None
+
+
+def probe(path):
+    """Whether ffprobe finds a picture in the file; a half-downloaded or
+    error-page "video" has none and stays out of the picker and rotation."""
+    result = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                  "stream=codec_type", "-of", "csv=p=0", str(path)])
+    record = stamp(path)
+    record["ok"] = result.returncode == 0 and "video" in result.stdout
+    return record
+
+
+def folder_poster(path, record):
+    """A small still of a watched video for the picker and the theme."""
+    key = hashlib.sha256(f"{path}|{record['size']}|{record['mtime']}".encode()).hexdigest()[:16]
+    target = POSTERS / f"folder-{key}.png"
+    if target.is_file(): return str(target)
+    POSTERS.mkdir(parents=True, exist_ok=True)
+    partial = target.with_suffix(".tmp.png")
+    for seek in (["-ss", "2"], []):
+        result = run(["ffmpeg", "-v", "error", "-y", *seek, "-i", str(path), "-frames:v", "1",
+                      "-vf", "scale=480:-2", str(partial)])
+        if result.returncode == 0 and partial.is_file() and partial.stat().st_size:
+            partial.replace(target); return str(target)
+    partial.unlink(missing_ok=True)
+    return None
+
+
+def folder_entries(config):
+    """Playable files in the watched folders. Unknown files are probed here;
+    posters are made by `scan`, so listing stays quick."""
+    cache = load_cache(); updates = {}; entries = []
+    for path in folder_files(config):
+        record = cached(cache, path)
+        if record is None:
+            try: record = updates[str(path)] = probe(path)
+            except OSError: continue
+        if not record.get("ok"): continue
+        video = path.suffix.lower() in VIDEO_EXTENSIONS
+        preview = record.get("poster") if video else str(path)
+        if preview and not Path(preview).is_file(): preview = None
         entries.append({
-            "id": "we:" + item.name, "kind": "live", "workshopId": item.name,
-            "title": str(data.get("title") or item.name), "type": str(data.get("type") or "unknown").lower(),
-            "path": str(item), "preview": str(preview_path) if preview_path else None,
-            "valid": True,
+            "id": folder_id(path), "kind": "folder", "title": path.stem.strip() or path.name,
+            "path": str(path), "preview": preview, "type": "video" if video else "image",
+            "folder": str(path.parent), "valid": True,
         })
-    return sorted(entries, key=lambda entry: entry["title"].lower())
+    merge_cache(updates)
+    return entries
+
+
+def scan(config):
+    """Probe new files and make missing posters; drop records of files that
+    left the folders. Runs without the controller lock: it can take a while."""
+    files = folder_files(config)
+    cache = load_cache(); updates = {}; unplayable = []
+    for path in files:
+        record = cached(cache, path)
+        try:
+            if record is None: record = probe(path)
+            if record.get("ok") and path.suffix.lower() in VIDEO_EXTENSIONS and not (
+                    record.get("poster") and Path(record["poster"]).is_file()):
+                record = dict(record, poster=folder_poster(path, record))
+        except OSError:
+            continue
+        if record != cache.get(str(path)): updates[str(path)] = record
+        if not record.get("ok"): unplayable.append(str(path))
+    merge_cache(updates, keep={str(path) for path in files})
+    posters = {record.get("poster") for record in load_cache().values() if isinstance(record, dict)}
+    if POSTERS.is_dir():
+        for stale in POSTERS.glob("folder-*.png"):
+            if str(stale) not in posters: stale.unlink(missing_ok=True)
+    return {"files": len(files), "unplayable": unplayable}
 
 
 def static_entries(config):
@@ -134,10 +231,18 @@ def static_entries(config):
 
 
 def entries(config=None):
-    """Everything OWE can draw. Scene and web projects are left out of the
-    picker and rotation; their ids stay in the config untouched."""
+    """Everything OWE can draw: watched folders first, then added files."""
     config = config or load_config()
-    return [entry for entry in dynamic_entries() + static_entries(config) if media_path(entry)]
+    return folder_entries(config) + static_entries(config)
+
+
+def rotation(config, available=None):
+    """Ids in the shuffle: every folder file not switched off, plus added
+    files switched on."""
+    available = entries(config) if available is None else available
+    excluded = set(config.get("excluded", [])); chosen = set(config.get("cycle", []))
+    return [entry["id"] for entry in available if entry.get("valid") and (
+        entry["id"] not in excluded if entry["kind"] == "folder" else entry["id"] in chosen)]
 
 
 def entry_by_id(entry_id, config=None):
@@ -176,19 +281,8 @@ def set_black():
     set_background(TRANSPARENT)
 
 
-def retire_legacy_renderer():
-    """Stop a linux-wallpaperengine an older version of this helper started."""
-    try: pid = int(LEGACY_PID.read_text().strip())
-    except (OSError, ValueError): return
-    try: os.killpg(pid, signal.SIGTERM)
-    except OSError:
-        try: os.kill(pid, signal.SIGTERM)
-        except OSError: pass
-    LEGACY_PID.unlink(missing_ok=True)
-
-
 def theme_source(entry):
-    if entry["kind"] == "static" and entry.get("type") != "video": return entry["path"]
+    if entry.get("type") != "video": return entry["path"]
     preview = entry.get("preview")
     if not preview or not Path(preview).is_file(): return None
     STATE.mkdir(parents=True, exist_ok=True)
@@ -237,7 +331,6 @@ def apply(entry_id, sync_theme=True):
     config = load_config(); entry = entry_by_id(entry_id, config)
     if not entry or not entry.get("valid"): raise RuntimeError("That wallpaper is unavailable")
     media = media_path(entry)
-    retire_legacy_renderer()
     # Applying a wallpaper is the explicit action that re-enables it after a stop.
     config["wallpaperEnabled"] = True
     config["active"] = entry_id; config["lastChanged"] = int(time.time()); save_config(config)
@@ -253,7 +346,7 @@ def cycle():
     config = load_config()
     # Cycling is an explicit user action, so it must re-enable a wallpaper
     # that was persistently stopped. Automatic rotation remains blocked in due().
-    valid = [entry["id"] for entry in entries(config) if entry.get("valid") and entry["id"] in config.get("cycle", [])]
+    valid = rotation(config)
     if not valid: raise RuntimeError("Select at least one available wallpaper for rotation")
     remaining = [item for item in config.get("shuffleRemaining", []) if item in valid and item != config.get("active")]
     if not remaining:
@@ -308,10 +401,33 @@ def remove_static(entry_id):
 
 
 def toggle_cycle(entry_id):
-    config = load_config(); items = list(config.get("cycle", []))
+    """Folder files are in the rotation until switched off; added files are
+    out of it until switched on."""
+    config = load_config()
+    key = "excluded" if entry_id.startswith("folder:") else "cycle"
+    items = list(config.get(key, []))
     if entry_id in items: items.remove(entry_id)
     elif entry_by_id(entry_id, config): items.append(entry_id)
-    config["cycle"] = items; config["shuffleRemaining"] = []; save_config(config); return {"cycle": items}
+    config[key] = items; config["shuffleRemaining"] = []; save_config(config)
+    return {"cycle": rotation(config)}
+
+
+def add_folder(path):
+    config = load_config(); folder = Path(os.path.expanduser(path)).resolve()
+    if not folder.is_dir(): raise RuntimeError(f"Not a folder: {folder}")
+    known = {Path(os.path.expanduser(str(item))).resolve() for item in config.get("folders", [])}
+    if folder not in known:
+        config["folders"] = list(config.get("folders", [])) + [str(folder)]
+        config["shuffleRemaining"] = []; save_config(config)
+    return {"folders": config["folders"]}
+
+
+def remove_folder(path):
+    config = load_config(); folder = Path(os.path.expanduser(path)).resolve()
+    kept = [item for item in config.get("folders", []) if Path(os.path.expanduser(str(item))).resolve() != folder]
+    if len(kept) == len(config.get("folders", [])): raise RuntimeError(f"Not a watched folder: {folder}")
+    config["folders"] = kept; config["shuffleRemaining"] = []; save_config(config)
+    return {"folders": kept}
 
 
 def settings(enabled=None, minutes=None):
@@ -326,7 +442,6 @@ def restore():
     background already is that wallpaper, so playback never restarts."""
     config = load_config()
     if not config.get("wallpaperEnabled", True):
-        retire_legacy_renderer()
         if current_background() != os.path.realpath(TRANSPARENT): set_black()
         write_active({"kind": "none"})
         return {"active": None, "disabled": True}
@@ -336,41 +451,17 @@ def restore():
         if current_background() == os.path.realpath(media_path(entry)):
             return {"active": active, "title": entry["title"], "unchanged": True}
         return apply(active, sync_theme=True)
-    candidates = [x for x in config.get("cycle", []) if entry_by_id(x, config) and entry_by_id(x, config).get("valid")]
-    if candidates: return apply(candidates[0])
+    if rotation(config): return cycle()
     write_active({"kind": "none"}); return {"active": None}
-
-
-def migrate_legacy():
-    """Import usable legacy choices once; cleanup is deliberately the installer’s job."""
-    config = load_config()
-    if config.get("migratedLegacy"):
-        return {"migrated": False, "reason": "already migrated"}
-    legacy = HOME / ".config/wallpaper-engine"
-    available = {entry["workshopId"]: entry["id"] for entry in dynamic_entries()}
-    imported = []
-    playlist = legacy / "playlist"
-    if playlist.is_file():
-        for line in playlist.read_text(errors="replace").splitlines():
-            candidate = available.get(line.strip())
-            if candidate and candidate not in imported: imported.append(candidate)
-    current = (legacy / "id").read_text().strip() if (legacy / "id").is_file() else ""
-    current_id = available.get(current, "")
-    if current_id and current_id not in imported: imported.insert(0, current_id)
-    if not imported and "969834539" in available: imported = [available["969834539"]]
-    if not imported and available: imported = [next(iter(available.values()))]
-    config["cycle"] = imported
-    config["active"] = current_id if current_id else (imported[0] if imported else "")
-    config["migratedLegacy"] = True
-    save_config(config)
-    return {"migrated": True, "cycle": imported, "active": config["active"]}
 
 
 def main(argv):
     command = argv[1] if len(argv) > 1 else "help"
     try:
         config = load_config()
-        if command == "entries": result = {"entries": entries(config), "cycle": config.get("cycle", []), "active": config.get("active", ""), "settings": {"rotationEnabled": config.get("rotationEnabled", True), "intervalMinutes": config.get("intervalMinutes", 30)}}
+        if command == "entries":
+            available = entries(config)
+            result = {"entries": available, "cycle": rotation(config, available), "folders": config.get("folders", []), "active": config.get("active", ""), "settings": {"rotationEnabled": config.get("rotationEnabled", True), "intervalMinutes": config.get("intervalMinutes", 30)}}
         elif command == "active": result = read_active()
         elif command == "apply": result = apply(argv[2])
         elif command == "cycle": result = cycle()
@@ -380,15 +471,17 @@ def main(argv):
         elif command == "toggle-cycle": result = toggle_cycle(argv[2])
         elif command == "settings": result = settings(argv[2] if len(argv) > 2 else None, argv[3] if len(argv) > 3 else None)
         elif command == "restore": result = restore()
-        elif command == "migrate-legacy": result = migrate_legacy()
+        elif command == "add-folder": result = add_folder(argv[2])
+        elif command == "remove-folder": result = remove_folder(argv[2])
+        elif command == "folders": result = {"folders": config.get("folders", [])}
+        elif command == "scan": result = scan(config)
         elif command == "stop":
-            retire_legacy_renderer()
             config["wallpaperEnabled"] = False
             save_config(config)
             set_black()
             write_active({"kind": "none"})
             result = {"stopped": True}
-        else: raise RuntimeError("usage: wallpaper-controller {entries|active|apply ID|cycle|due|add-static PATH...|remove-static ID|toggle-cycle ID|settings ENABLED MINUTES|restore|migrate-legacy|stop}")
+        else: raise RuntimeError("usage: wallpaper-controller {entries|active|apply ID|cycle|due|add-static PATH...|remove-static ID|add-folder DIR|remove-folder DIR|folders|scan|toggle-cycle ID|settings ENABLED MINUTES|restore|stop}")
         print(json.dumps(result, ensure_ascii=False))
     except (RuntimeError, IndexError, ValueError) as error:
         print(json.dumps({"error": str(error)})); sys.exit(1)
@@ -396,6 +489,9 @@ def main(argv):
 
 if __name__ == "__main__":
     STATE.mkdir(parents=True, exist_ok=True)
+    if sys.argv[1:2] == ["scan"]:
+        # Posters for a big folder take a while; let apply and due run meanwhile.
+        main(sys.argv); sys.exit(0)
     with (STATE / "controller.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         main(sys.argv)
